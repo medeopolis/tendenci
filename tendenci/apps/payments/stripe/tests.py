@@ -12,12 +12,16 @@ from model_bakery import baker
 from tendenci.apps.invoices.models import Invoice
 from tendenci.apps.payments.models import Payment
 from tendenci.apps.payments.stripe.utils import (
+    auto_renew_customer_idempotency_key,
     build_payment_intent_params,
     charge_customer_off_session,
+    interactive_payment_intent_idempotency_key,
     payment_method_code_from_intent,
     payment_update_from_intent,
+    recurring_payment_intent_idempotency_key,
     user_facing_stripe_message,
 )
+from tendenci.apps.recurring_payments.models import RecurringPaymentInvoice
 from tendenci.apps.payments.stripe.views import _create_payment_intent_for_payment
 
 # Host the browser is on, deliberately different from the Site URL setting.
@@ -56,6 +60,30 @@ def _make_payment(invoice=None, **kwargs):
     }
     defaults.update(kwargs)
     return baker.make(Payment, **defaults)
+
+
+class StripeIdempotencyKeyTests(SimpleTestCase):
+    def test_interactive_payment_intent_key_uses_payment_id(self):
+        self.assertEqual(
+            interactive_payment_intent_idempotency_key(42),
+            'tendenci-payment-intent-42',
+        )
+
+    def test_recurring_payment_intent_key_preserves_cycle_identity(self):
+        self.assertEqual(
+            recurring_payment_intent_idempotency_key(3, Decimal('25.00')),
+            'tendenci-rp-invoice-3-2500',
+        )
+
+    def test_auto_renew_customer_key_is_stable_and_distinct(self):
+        customer_key = auto_renew_customer_idempotency_key(42)
+
+        self.assertEqual(customer_key, 'tendenci-auto-renew-customer-42')
+        self.assertEqual(customer_key, auto_renew_customer_idempotency_key(42))
+        self.assertNotEqual(
+            customer_key,
+            interactive_payment_intent_idempotency_key(42),
+        )
 
 
 class BuildPaymentIntentParamsTests(TestCase):
@@ -334,6 +362,66 @@ class ChargeCustomerOffSessionTests(TestCase):
         self.assertIn('No payment method', response['response_reason_text'])
 
 
+class RecurringPaymentIdempotencyTests(SimpleTestCase):
+    def test_recurring_invoice_key_reaches_payment_intent_create(self):
+        invoice = MagicMock()
+        invoice.balance = Decimal('25.00')
+        invoice.stripe_connected_account.return_value = (None, None)
+        recurring_payment = SimpleNamespace(
+            user=MagicMock(),
+            customer_profile_id='cus_1',
+            platform='stripe',
+            description='Renewal',
+        )
+        recurring_invoice = SimpleNamespace(
+            id=3,
+            invoice=invoice,
+            recurring_payment=recurring_payment,
+            billing_cycle_start_dt=None,
+            billing_cycle_end_dt=None,
+            save=MagicMock(),
+        )
+        payment = MagicMock()
+        payment.id = 9
+        payment.guid = 'guid-9'
+        payment.amount = Decimal('25.00')
+        payment.description = 'Renewal'
+        payment.invoice = invoice
+
+        stripe_module = MagicMock()
+        stripe_module.error = stripe.error
+        stripe_module.CardError = stripe.error.CardError
+        stripe_module.PaymentIntent.create.return_value = SimpleNamespace(
+            status='succeeded',
+            created=42,
+            latest_charge='ch_off_session',
+        )
+
+        with patch(
+                'tendenci.apps.recurring_payments.models.Payment',
+                return_value=payment), \
+                patch(
+                    'tendenci.apps.recurring_payments.models.PaymentTransaction'
+                ), \
+                patch('tendenci.apps.recurring_payments.models.stripe',
+                      stripe_module), \
+                patch('tendenci.apps.payments.stripe.utils.configure_stripe'), \
+                patch('tendenci.apps.payments.stripe.utils.get_setting',
+                      return_value='usd'), \
+                patch(
+                    'tendenci.apps.payments.stripe.utils.'
+                    'customer_off_session_payment_method_id',
+                    return_value='pm_card'):
+            RecurringPaymentInvoice.make_payment_transaction(
+                recurring_invoice, 'pm_card')
+
+        self.assertEqual(
+            stripe_module.PaymentIntent.create.call_args.kwargs[
+                'idempotency_key'],
+            'tendenci-rp-invoice-3-2500',
+        )
+
+
 @patch('tendenci.apps.payments.stripe.views.build_payment_intent_params',
        return_value={'amount': 1000, 'currency': 'usd'})
 @patch('tendenci.apps.payments.stripe.views.configure_stripe')
@@ -343,23 +431,28 @@ class CreatePaymentIntentTests(TestCase):
 
     def _payment_for(self, connected_account, scope):
         payment = MagicMock()
+        payment.id = 42
         payment.invoice.stripe_connected_account.return_value = (
             connected_account, scope)
         return payment
 
     def _create(self, payment):
-        with patch('tendenci.apps.payments.stripe.views.stripe.Customer.create') as customer, \
-                patch('tendenci.apps.payments.stripe.views.stripe.PaymentIntent.create'):
+        with patch(
+                'tendenci.apps.payments.stripe.views.stripe.Customer.create'
+        ) as customer, patch(
+            'tendenci.apps.payments.stripe.views.stripe.PaymentIntent.create'
+        ) as payment_intent:
             customer.return_value = SimpleNamespace(id='cus_new')
             _create_payment_intent_for_payment(payment, 'usd')
-        return customer
+        return customer, payment_intent
 
     def test_customer_created_on_standard_connected_account(
             self, mock_membership, mock_configure, mock_params):
         mock_membership.return_value = SimpleNamespace(
             user=SimpleNamespace(email='member@example.com'))
 
-        customer = self._create(self._payment_for('acct_standard', 'standard'))
+        customer, _ = self._create(
+            self._payment_for('acct_standard', 'standard'))
 
         self.assertEqual(
             customer.call_args.kwargs['stripe_account'], 'acct_standard')
@@ -369,9 +462,24 @@ class CreatePaymentIntentTests(TestCase):
         mock_membership.return_value = SimpleNamespace(
             user=SimpleNamespace(email='member@example.com'))
 
-        customer = self._create(self._payment_for('acct_express', 'express'))
+        customer, _ = self._create(
+            self._payment_for('acct_express', 'express'))
 
         self.assertNotIn('stripe_account', customer.call_args.kwargs)
+
+    def test_customer_and_payment_intent_use_distinct_idempotency_keys(
+            self, mock_membership, mock_configure, mock_params):
+        mock_membership.return_value = SimpleNamespace(
+            user=SimpleNamespace(email='member@example.com'))
+
+        customer, payment_intent = self._create(
+            self._payment_for('acct_standard', 'standard'))
+
+        customer_key = customer.call_args.kwargs['idempotency_key']
+        payment_intent_key = payment_intent.call_args.kwargs['idempotency_key']
+        self.assertEqual(customer_key, 'tendenci-auto-renew-customer-42')
+        self.assertEqual(payment_intent_key, 'tendenci-payment-intent-42')
+        self.assertNotEqual(customer_key, payment_intent_key)
 
 
 @override_settings(

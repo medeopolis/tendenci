@@ -57,6 +57,19 @@ def user_facing_stripe_message(exc, fallback):
     return fallback
 
 
+def interactive_payment_intent_idempotency_key(payment_id):
+    return 'tendenci-payment-intent-{}'.format(payment_id)
+
+
+def recurring_payment_intent_idempotency_key(invoice_id, amount):
+    amount_in_cents = math.trunc(amount * 100)
+    return 'tendenci-rp-invoice-{}-{}'.format(invoice_id, amount_in_cents)
+
+
+def auto_renew_customer_idempotency_key(payment_id):
+    return 'tendenci-auto-renew-customer-{}'.format(payment_id)
+
+
 def build_payment_intent_params(payment, currency, customer_id=None,
                                 setup_future_usage=None):
     """Build PaymentIntent.create kwargs. Never set payment method types (use Dashboard dynamic methods)."""

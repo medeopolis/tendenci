@@ -2,7 +2,6 @@ import uuid
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal
-import math
 import stripe
 from zoneinfo import ZoneInfo
 from django.db import models
@@ -27,6 +26,7 @@ from tendenci.apps.site_settings.utils import get_setting
 from tendenci.apps.payments.stripe.utils import (
     charge_customer_off_session,
     configure_stripe,
+    recurring_payment_intent_idempotency_key,
 )
 from tendenci.apps.payments.authorizenet.utils import AuthNetAPI
 
@@ -663,8 +663,8 @@ class RecurringPaymentInvoice(models.Model):
                 payment,
                 self.recurring_payment.customer_profile_id,
                 description=description,
-                idempotency_key='tendenci-rp-invoice-{}-{}'.format(
-                    self.id, math.trunc(amount * 100)),
+                idempotency_key=recurring_payment_intent_idempotency_key(
+                    self.id, amount),
             )
             if not payment_profile_id:
                 payment_profile_id = response_d.get('payment_method_id') or ''

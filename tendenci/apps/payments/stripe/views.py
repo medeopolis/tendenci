@@ -30,9 +30,11 @@ from tendenci.apps.payments.utils import log_payment, send_payment_notice
 from tendenci.apps.payments.models import Payment
 from .forms import BillingInfoForm, AccountOnBoardingForm
 from .utils import (
+    auto_renew_customer_idempotency_key,
     build_payment_intent_params,
     configure_stripe,
     connected_account_request_options,
+    interactive_payment_intent_idempotency_key,
     payment_update_from_intent,
     user_facing_stripe_message,
 )
@@ -80,6 +82,8 @@ def _create_payment_intent_for_payment(payment, currency):
             customer = stripe.Customer.create(
                 email=membership.user.email,
                 description='For membership auto renew',
+                idempotency_key=auto_renew_customer_idempotency_key(
+                    payment.id),
                 **request_options,
             )
             customer_id = customer.id
@@ -95,7 +99,11 @@ def _create_payment_intent_for_payment(payment, currency):
         customer_id=customer_id,
         setup_future_usage=setup_future_usage,
     )
-    payment_intent = stripe.PaymentIntent.create(**params)
+    payment_intent = stripe.PaymentIntent.create(
+        **params,
+        idempotency_key=interactive_payment_intent_idempotency_key(
+            payment.id),
+    )
     return payment_intent, membership, customer_id
 
 
